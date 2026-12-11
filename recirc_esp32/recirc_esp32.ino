@@ -6,7 +6,9 @@
 // What it does:
 //   Every interval_min minutes, on the clock (:00, :20, :40 by default), if someone is home and it is not quiet
 //   hours (23:00-07:00), run the pump until the return line has warmed rise_F above where it started, or for
-//   max_run_s seconds, whichever comes first.  The "run now" button (IO2) runs it regardless of presence or the
+//   max_run_s seconds, whichever comes first.  It also runs at once when the house goes from empty to someone home
+//   (not in quiet hours, and not in the first 10 minutes after boot), and skips a scheduled run within
+//   interval_min / 2 of the end of any other run.  The "run now" button (IO2) runs it regardless of presence or the
 //   hour.  The pump never runs without a working return-line temperature.
 //
 //   Someone is home when any of these holds:
@@ -1111,8 +1113,8 @@ void presence_task(void *arg)
 // ---------------------------------------------------------------------------------------------------------------
 // The pump
 
-enum Trigger { T_SCHEDULE, T_BUTTON, T_COMMAND };
-const char *trigger_names[] = {"schedule", "button", "command"};
+enum Trigger { T_SCHEDULE, T_BUTTON, T_COMMAND, T_ARRIVE };
+const char *trigger_names[] = {"schedule", "button", "command", "arrive"};
 
 bool pump_running = false;
 Trigger run_trigger;
@@ -1124,10 +1126,12 @@ int runs_today = 0;
 unsigned long run_seconds_today = 0;
 int today = -1;
 String last_run_text = "none yet";
+bool ran_before = false;          // For skipping a scheduled run right after another one
+unsigned long last_run_end_ms;
 
 void relay(bool on) { digitalWrite(RELAY_PIN, on ? HIGH : LOW); }
 
-void start_run(int why)     // why: T_SCHEDULE, T_BUTTON or T_COMMAND
+void start_run(int why)     // why: T_SCHEDULE, T_BUTTON, T_COMMAND or T_ARRIVE
 {
   if (pump_running) return;
   if (!probe_ok()) {
@@ -1150,6 +1154,8 @@ void stop_run(const char *reason)
   if (!pump_running) return;
   relay(false);
   pump_running = false;
+  ran_before = true;
+  last_run_end_ms = millis();
   unsigned long secs = (millis() - run_start_ms + 500) / 1000;
   runs_today++;
   run_seconds_today += secs;
@@ -1181,14 +1187,20 @@ bool quiet_hours(int hour)
   return hour >= cfg.quiet_start_h && hour < cfg.quiet_end_h;
 }
 
+#define ARRIVE_SETTLE_MS (10 * 60000UL)   // After boot, presence is still being learned: no arrival runs yet
+
 void schedule(void)               // Called every second
 {
   static long last_slot = -1;
   static unsigned long last_untimed_run;
+  static bool was_home = true;
+  bool home = someone_home();
+  bool arrived = home && !was_home && millis() > ARRIVE_SETTLE_MS;   // Empty -> someone home
+  was_home = home;
   if (!time_valid) {              // No clock yet: keep the interval from boot, ignore quiet hours
     if (millis() - last_untimed_run >= (unsigned long)cfg.interval_min * 60000UL) {
       last_untimed_run = millis();
-      if (someone_home()) start_run(T_SCHEDULE);
+      if (home) start_run(T_SCHEDULE);
     }
     return;
   }
@@ -1196,13 +1208,15 @@ void schedule(void)               // Called every second
   struct tm tm;
   localtime_r(&t, &tm);
   if (tm.tm_yday != today) { today = tm.tm_yday; runs_today = 0; run_seconds_today = 0; }
+  if (arrived && !quiet_hours(tm.tm_hour)) start_run(T_ARRIVE);
   long slot = ((long)tm.tm_yday * 24 * 60 + tm.tm_hour * 60 + tm.tm_min) / cfg.interval_min;
   if (slot == last_slot) return;
   bool first = last_slot < 0;
   last_slot = slot;
   if (first) return;              // Don't run just because we booted
   if (quiet_hours(tm.tm_hour)) return;
-  if (!someone_home()) return;
+  if (!home) return;
+  if (pump_running || (ran_before && millis() - last_run_end_ms < (unsigned long)cfg.interval_min * 30000UL)) return;
   start_run(T_SCHEDULE);
 }
 

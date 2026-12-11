@@ -8,6 +8,10 @@ Controller for a house's hot-water recirculation pump: a Waveshare
 
 - Every 20 minutes, on the clock (:00, :20, :40), it runs the pump until the return line has warmed 4 °F above
   where it started, or for 80 seconds, whichever comes first.
+- It also runs at once when the house goes from empty to someone home, so the taps are hot on arrival (one run
+  is enough: it stops when the return line has warmed, long before that water is hot). Not in quiet hours, and not
+  in the first 10 minutes after a boot, while presence is still being learned. A scheduled run within 10 minutes
+  (half the interval) of the end of another run is skipped. Logged as `run arrive ...`.
 - It runs only when someone is home, and never from 11 PM to 7 AM.
 - The run-now button runs it at any time.
 - It never runs without a working return-line temperature.
