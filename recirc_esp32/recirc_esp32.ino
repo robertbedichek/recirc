@@ -49,6 +49,9 @@
 //   hue delete-light <bridge>.<id>  remove a bulb the bridge reports unreachable (a ghost of a replaced bulb)
 //   hue delete-sensor <bridge>.<id> the same for a switch or sensor (ids from hue batteries)
 //   hue rooms                       rooms and zones with their bulbs, and the rooms each switch acts on
+//   washlet add <mac> | washlet del <mac> | washlets [on|off]   Kasa plugs powering the toilet seats (see "Washlets";
+//                                   "washlets on|off" switches them once, for a test, without changing the plan)
+//   kasa auth <64 hex> | kasa       the KLAP login hash for newer Kasa plugs (from "rcctl kasa-auth"), or whether it is set
 //   upload on|off | update check | reboot | help
 
 #include <Arduino.h>
@@ -66,6 +69,8 @@
 #include <esp_ota_ops.h>
 #include <esp_sntp.h>
 #include <mbedtls/sha256.h>
+#include <mbedtls/aes.h>
+#include <esp_random.h>
 #include "lwip/etharp.h"
 #include "lwip/netif.h"
 #include "lwip/tcpip.h"
@@ -73,6 +78,7 @@
 #include "secrets.h"   // RC_WIFI_SSID, RC_WIFI_PASS (optional RC_WIFI2_SSID, RC_WIFI2_PASS), RC_LAN_TOKEN, RC_INGEST_TOKEN, RC_FW_TOKEN: written by rcctl, not in git
 #include "version.h"   // RC_BUILD_ID: written by rcctl on every build, not in git
 #include "hue_json.h"  // Streaming scanner for the Hue bridges' replies
+#include "washlet.h"   // struct Washlet (Kasa plugs powering the toilet seats)
 
 #define HOSTNAME        "recirc"
 #define RELAY_PIN       (47)
@@ -107,6 +113,8 @@ struct Settings {
   String ignore;              // "aa:bb:cc:dd:ee:ff;..." private-address devices that never mean someone is home
   bool watch = true;          // Alert on signs of someone at the house while no family phone is on the network
   String hue;                 // "ip key\n" per paired Hue bridge (key from "hue pair")
+  String washlets;            // "aa:bb:cc:dd:ee:ff;..." Kasa plugs powering the toilet seats
+  String kasa_auth;           // 64 hex: sha256(sha1(email) + sha1(password)) of the TP-Link login, for KLAP plugs
 } cfg;
 
 Preferences prefs;
@@ -130,6 +138,8 @@ void save_settings(void)
   prefs.putString("ignore", cfg.ignore);
   prefs.putBool("watch", cfg.watch);
   prefs.putString("hue", cfg.hue);
+  prefs.putString("washlets", cfg.washlets);
+  prefs.putString("kasa_auth", cfg.kasa_auth);
   if (prefs.isKey("hue_ip")) prefs.remove("hue_ip");          // Replaced by "hue"
   if (prefs.isKey("hue_user")) prefs.remove("hue_user");
   prefs.end();
@@ -154,6 +164,8 @@ void load_settings(void)
   cfg.ignore = prefs.getString("ignore", "");
   cfg.watch = prefs.getBool("watch", cfg.watch);
   cfg.hue = prefs.getString("hue", "");
+  cfg.washlets = prefs.getString("washlets", "");
+  cfg.kasa_auth = prefs.getString("kasa_auth", "");
   if (cfg.hue.length() == 0 && prefs.getString("hue_user", "").length())     // One bridge, from before 2026-11-17
     cfg.hue = prefs.getString("hue_ip", "") + " " + prefs.getString("hue_user", "") + "\n";
   prefs.end();
@@ -394,6 +406,14 @@ Guest guests[24];
 int guest_count = 0;
 uint8_t ignored[16][6];
 int ignored_count = 0;
+
+// Washlets (see below): Kasa plugs listed by MAC; the ARP sweep fills in their addresses.
+#define WASH_MAX 6
+Washlet washlets[WASH_MAX];
+int washlet_count = 0;
+volatile bool wash_reload = true;     // cfg.washlets changed: the presence task rebuilds the table
+volatile int wash_manual = -1;        // "washlets on|off": switch them once, from the presence task
+int wash_target = -1;                 // What presence last called for: -1 not yet, 0 off, 1 on
 int arrivals_phone = 0, arrivals_guest = 0;  // Counted in lwIP's thread (presence_mutex held), logged by the presence task
 unsigned long guest_arrival_ms = 0;   // millis() a guest device last arrived, 0 if none since boot
 volatile unsigned long occupancy_ms = 0;   // millis() of the last /occupied signal, 0 if none since boot
@@ -594,6 +614,8 @@ static void arp_scan_table(void *arg)
         family = true;
       }
     }
+    for (int w = 0; w < washlet_count; w++)
+      if (memcmp(washlets[w].mac, eth->addr, 6) == 0) washlets[w].ip = ip->addr;
     if (family || !cfg.guests || !private_mac(eth->addr)) continue;
     bool skip = false;
     for (int k = 0; k < ignored_count; k++) if (memcmp(ignored[k], eth->addr, 6) == 0) skip = true;
@@ -1071,6 +1093,246 @@ String hue_pair(const String &ip)
   return "paired with the Hue bridge at " + ip;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Washlets: Kasa smart plugs powering the toilet seats.  On as soon as someone is home; off once the house has read
+// empty for WASH_OFF_DELAY_MS more (presence drops out for a sweep or two even with people here).  Only at those
+// changes, so a plug switched by hand stays that way until the next arrival or departure.  Once presence has settled
+// after boot (BOOT_GRACE_MS) they are set to match it, so power coming back to an empty house doesn't leave them on.
+// Plugs are listed by MAC ("washlet add <mac>"); the ARP sweep finds their addresses.  Older plugs answer the open
+// protocol on TCP 9999 (XOR "autokey" 171); newer ones only KLAP: HTTP on port 80, a handshake proving the owner's
+// login hash (cfg.kasa_auth, sha256(sha1(email) + sha1(password)), set by "rcctl kasa-auth"; never the password), then
+// AES-128-CBC requests.  In recirc.txt they appear only by number, never by MAC, address or name.
+
+#define WASH_OFF_DELAY_MS (60 * 60000UL)
+#define WASH_RETRY_MS (60000UL)
+#define WASH_ALERT_TRIES (5)          // Alert after this many failed tries (one a minute) ...
+#define WASH_GIVE_UP (30)             // ... and stop trying after this many
+
+void load_washlets(void)              // From cfg.washlets; presence task only.  Keeps addresses of plugs still listed
+{
+  Washlet old[WASH_MAX];
+  int old_count = washlet_count;
+  for (int i = 0; i < old_count; i++) old[i] = washlets[i];
+  washlet_count = 0;
+  int start = 0;
+  while (start < (int)cfg.washlets.length() && washlet_count < WASH_MAX) {
+    int end = cfg.washlets.indexOf(';', start);
+    if (end < 0) end = cfg.washlets.length();
+    uint8_t m[6];
+    if (parse_mac(cfg.washlets.substring(start, end), m)) {
+      Washlet &w = washlets[washlet_count++];
+      w = Washlet();
+      memcpy(w.mac, m, 6);
+      w.state = -1;
+      for (int i = 0; i < old_count; i++)
+        if (memcmp(old[i].mac, m, 6) == 0) { w.ip = old[i].ip; w.proto = old[i].proto; w.state = old[i].state; }
+    }
+    start = end + 1;
+  }
+}
+
+static bool kasa_legacy(uint32_t ip, const String &cmd, String &reply)
+{
+  WiFiClient c;
+  if (!c.connect(IPAddress(ip), 9999, 3000)) return false;
+  size_t n = cmd.length();
+  uint8_t *b = (uint8_t *)malloc(n + 4);
+  if (!b) return false;
+  b[0] = n >> 24; b[1] = n >> 16; b[2] = n >> 8; b[3] = n;
+  uint8_t k = 171;
+  for (size_t i = 0; i < n; i++) { k ^= (uint8_t)cmd[i]; b[4 + i] = k; }
+  c.write(b, n + 4);
+  free(b);
+  uint8_t hdr[4];
+  size_t got = 0;
+  uint32_t len = 0;
+  unsigned long deadline = millis() + 4000;
+  reply = "";
+  k = 171;
+  while (millis() < deadline && (c.connected() || c.available())) {
+    while (c.available()) {
+      int ch = c.read();
+      if (ch < 0) break;
+      if (got < 4) { hdr[got++] = ch; if (got == 4) { len = ((uint32_t)hdr[0] << 24) | (hdr[1] << 16) | (hdr[2] << 8) | hdr[3]; if (len > 16384) return false; } continue; }
+      reply += (char)(k ^ (uint8_t)ch);
+      k = ch;
+      got++;
+    }
+    if (got >= 4 && got - 4 >= len) break;
+    delay(2);
+  }
+  c.stop();
+  return got >= 4 && got - 4 == len;
+}
+
+static void sha256_of(const uint8_t *a, size_t an, const uint8_t *b, size_t bn, const uint8_t *c, size_t cn, uint8_t out[32])
+{
+  mbedtls_sha256_context x;
+  mbedtls_sha256_init(&x);
+  mbedtls_sha256_starts(&x, 0);
+  if (an) mbedtls_sha256_update(&x, a, an);
+  if (bn) mbedtls_sha256_update(&x, b, bn);
+  if (cn) mbedtls_sha256_update(&x, c, cn);
+  mbedtls_sha256_finish(&x, out);
+  mbedtls_sha256_free(&x);
+}
+
+static bool klap_post(uint32_t ip, const String &path, const uint8_t *body, size_t n, String &cookie, std::vector<uint8_t> &resp)
+{
+  WiFiClient cl;
+  HTTPClient http;
+  http.setConnectTimeout(3000);
+  http.setTimeout(4000);
+  if (!http.begin(cl, IPAddress(ip).toString(), 80, path)) return false;
+  http.addHeader("Content-Type", "application/octet-stream");
+  if (cookie.length()) http.addHeader("Cookie", cookie);
+  const char *keys[] = {"Set-Cookie"};
+  http.collectHeaders(keys, 1);
+  int code = http.POST((uint8_t *)body, n);
+  if (code != 200) { http.end(); return false; }
+  String sc = http.header("Set-Cookie");
+  if (sc.length()) cookie = sc.indexOf(';') < 0 ? sc : sc.substring(0, sc.indexOf(';'));
+  int len = http.getSize();
+  NetworkClient *st = http.getStreamPtr();
+  resp.clear();
+  unsigned long deadline = millis() + 4000;
+  while ((len < 0 || (int)resp.size() < len) && millis() < deadline && st && (st->connected() || st->available())) {
+    while (st->available()) resp.push_back((uint8_t)st->read());
+    delay(2);
+  }
+  http.end();
+  return len < 0 || (int)resp.size() == len;
+}
+
+static bool kasa_klap(uint32_t ip, const String &cmd, String &reply, String &err)
+{
+  uint8_t auth[32];
+  if (cfg.kasa_auth.length() != 64) { err = "no Kasa login hash (kasa auth)"; return false; }
+  for (int i = 0; i < 32; i++) auth[i] = strtoul(cfg.kasa_auth.substring(2 * i, 2 * i + 2).c_str(), nullptr, 16);
+  uint8_t local[16], remote[16], h[32];
+  esp_fill_random(local, 16);
+  String cookie;
+  std::vector<uint8_t> resp;
+  if (!klap_post(ip, "/app/handshake1", local, 16, cookie, resp) || resp.size() < 48) { err = "no answer"; return false; }
+  memcpy(remote, resp.data(), 16);
+  sha256_of(local, 16, remote, 16, auth, 32, h);
+  if (memcmp(h, resp.data() + 16, 32) != 0) { err = "login not accepted"; return false; }
+  sha256_of(remote, 16, local, 16, auth, 32, h);
+  if (!klap_post(ip, "/app/handshake2", h, 32, cookie, resp)) { err = "handshake refused"; return false; }
+  uint8_t seeds[64], key[32], ivseq[32], sig[32];
+  memcpy(seeds, local, 16); memcpy(seeds + 16, remote, 16); memcpy(seeds + 32, auth, 32);
+  sha256_of((const uint8_t *)"lsk", 3, seeds, 64, nullptr, 0, key);
+  sha256_of((const uint8_t *)"iv", 2, seeds, 64, nullptr, 0, ivseq);
+  sha256_of((const uint8_t *)"ldk", 3, seeds, 64, nullptr, 0, sig);
+  int32_t seq = (int32_t)(((uint32_t)ivseq[28] << 24) | (ivseq[29] << 16) | (ivseq[30] << 8) | ivseq[31]);
+  seq++;
+  uint8_t iv[16], ivc[16], seqb[4] = {(uint8_t)((uint32_t)seq >> 24), (uint8_t)((uint32_t)seq >> 16), (uint8_t)((uint32_t)seq >> 8), (uint8_t)seq};
+  memcpy(iv, ivseq, 12); memcpy(iv + 12, seqb, 4);
+  size_t n = cmd.length(), padded = (n / 16 + 1) * 16;
+  std::vector<uint8_t> plain(padded), body(32 + padded);
+  memcpy(plain.data(), cmd.c_str(), n);
+  memset(plain.data() + n, padded - n, padded - n);                 // PKCS#7
+  mbedtls_aes_context a;
+  mbedtls_aes_init(&a);
+  mbedtls_aes_setkey_enc(&a, key, 128);
+  memcpy(ivc, iv, 16);
+  mbedtls_aes_crypt_cbc(&a, MBEDTLS_AES_ENCRYPT, padded, ivc, plain.data(), body.data() + 32);
+  mbedtls_aes_free(&a);
+  uint8_t sigin[32];                 // sha256(sig[0:28] + seq + ciphertext)
+  sha256_of(sig, 28, seqb, 4, body.data() + 32, padded, sigin);
+  memcpy(body.data(), sigin, 32);
+  if (!klap_post(ip, "/app/request?seq=" + String((long)seq), body.data(), body.size(), cookie, resp) ||
+      resp.size() < 48 || (resp.size() - 32) % 16) { err = "request refused"; return false; }
+  std::vector<uint8_t> out(resp.size() - 32);
+  mbedtls_aes_init(&a);
+  mbedtls_aes_setkey_dec(&a, key, 128);
+  memcpy(ivc, iv, 16);
+  mbedtls_aes_crypt_cbc(&a, MBEDTLS_AES_DECRYPT, out.size(), ivc, resp.data() + 32, out.data());
+  mbedtls_aes_free(&a);
+  size_t pad = out.back();
+  if (pad < 1 || pad > 16 || pad > out.size()) { err = "bad reply"; return false; }
+  reply = String((const char *)out.data(), out.size() - pad);
+  return true;
+}
+
+static bool kasa_call(Washlet &w, const String &cmd, String &reply)
+{
+  if (!w.ip) { w.err = "address not seen yet"; return false; }
+  if (w.proto != 2 && kasa_legacy(w.ip, cmd, reply)) { w.proto = 1; return true; }
+  if (w.proto == 1) { w.err = "no answer"; return false; }
+  String err;
+  if (kasa_klap(w.ip, cmd, reply, err)) { w.proto = 2; return true; }
+  w.err = err;
+  return false;
+}
+
+static bool wash_set(Washlet &w, int on)     // Switch, then read back
+{
+  String r;
+  if (!kasa_call(w, String("{\"system\":{\"set_relay_state\":{\"state\":") + on + "}}}", r)) return false;
+  if (!kasa_call(w, "{\"system\":{\"get_sysinfo\":{}}}", r)) return false;
+  String want = String("\"relay_state\":") + on;
+  if (r.indexOf(want) < 0) { w.err = "did not change"; return false; }
+  w.state = on;
+  return true;
+}
+
+void washlet_check(void)              // From the presence task, every second
+{
+  if (wash_reload) { wash_reload = false; load_washlets(); }
+  if (!washlet_count) return;
+  if (wash_manual >= 0) {             // "washlets on|off": once, without changing the plan
+    int on = wash_manual;
+    wash_manual = -1;
+    for (int i = 0; i < washlet_count; i++) if (!wash_set(washlets[i], on)) washlets[i].state = -1;
+    return;
+  }
+  if (millis() < BOOT_GRACE_MS) return;      // Presence is still being learned
+  static unsigned long empty_since = 0;
+  int want = wash_target;
+  if (someone_home()) { empty_since = 0; want = 1; }
+  else {
+    if (!empty_since) empty_since = millis();
+    if (wash_target != 0 && (wash_target < 0 || millis() - empty_since >= WASH_OFF_DELAY_MS)) want = 0;
+  }
+  if (want != wash_target) {
+    bool first = wash_target < 0;
+    wash_target = want;
+    for (int i = 0; i < washlet_count; i++) { washlets[i].pending = true; washlets[i].tries = 0; washlets[i].last_try = 0; }
+    log_event(String("washlets ") + (want ? "on: someone is home" : first ? "off: nobody home" : "off: the house has been empty an hour"));
+  }
+  for (int i = 0; i < washlet_count; i++) {
+    Washlet &w = washlets[i];
+    if (!w.pending || (w.last_try && millis() - w.last_try < WASH_RETRY_MS)) continue;
+    w.last_try = millis();
+    w.tries++;
+    if (wash_set(w, wash_target)) {
+      w.pending = false;
+      w.err = "";
+      if (w.tries > WASH_ALERT_TRIES) log_event("washlet " + String(i + 1) + " switched " + (wash_target ? "on" : "off") + " after all");
+    } else {
+      w.state = -1;
+      if (w.tries == WASH_ALERT_TRIES)
+        log_event("alert washlet " + String(i + 1) + " did not switch " + (wash_target ? "on" : "off") + ": " + w.err);
+      if (w.tries >= WASH_GIVE_UP) w.pending = false;
+    }
+  }
+}
+
+String washlets_text(void)            // For the "washlets" command (LAN token or USB only): MACs and addresses
+{
+  String r = String("plan ") + (wash_target < 0 ? "not decided yet" : wash_target ? "on" : "off") +
+             ", Kasa login hash " + (cfg.kasa_auth.length() == 64 ? "set" : "not set") + "\n";
+  for (int i = 0; i < washlet_count; i++) {
+    Washlet &w = washlets[i];
+    r += String(i + 1) + " " + mac_text(w.mac) + " " + (w.ip ? IPAddress(w.ip).toString() : String("(address not seen yet)")) +
+         " " + (w.proto == 1 ? "open" : w.proto == 2 ? "klap" : "?") + " " +
+         (w.state < 0 ? "state unknown" : w.state ? "on" : "off") + (w.pending ? ", switching" : "") +
+         (w.err.length() ? ", last error: " + w.err : "") + "\n";
+  }
+  return washlet_count ? r : r + "no washlets listed (washlet add <mac>)";
+}
+
 void presence_task(void *arg)
 {
   unsigned long last_sweep = 0, last_hue = 0;
@@ -1080,6 +1342,7 @@ void presence_task(void *arg)
     vTaskDelay(pdMS_TO_TICKS(1000));
     if (hue_reload) { hue_reload = false; load_bridges(); last_hue = 0; }
     watch_check();
+    washlet_check();
     if (millis() - last_hue > 60000 || last_hue == 0) { last_hue = millis(); hue_poll(); }
     if (bridge_count && time_valid && millis() > 180000) {   // Batteries: 3 min after boot or pairing, then 09:00 daily
       time_t t = time(nullptr);
@@ -1392,13 +1655,55 @@ String run_command(String c)
     if (rest == "lights") { hue_batt_pending = bridge_count > 0; return hue_lights_text() + "(reading them again now)"; }
     return hue_bridges_text();
   }
+  if (verb == "washlet" || verb == "washlets") {
+    if (rest == "on" || rest == "off") { wash_manual = rest == "on"; return "switching them " + rest + " once (the plan is unchanged)\n" + washlets_text(); }
+    String sub = rest.substring(0, rest.indexOf(' ') < 0 ? rest.length() : rest.indexOf(' '));
+    if (sub == "add" || sub == "del") {
+      uint8_t m[6];
+      if (!parse_mac(rest.substring(sub.length()), m)) return "washlet add <aa:bb:cc:dd:ee:ff> | washlet del <mac>";
+      String key = mac_text(m), kept;
+      int start = 0;
+      while (start < (int)cfg.washlets.length()) {        // Rebuild the list without this MAC
+        int end = cfg.washlets.indexOf(';', start);
+        if (end < 0) end = cfg.washlets.length();
+        String item = cfg.washlets.substring(start, end);
+        if (item.length() && item != key) kept += (kept.length() ? ";" : "") + item;
+        start = end + 1;
+      }
+      if (sub == "add") kept += (kept.length() ? ";" : "") + key;
+      cfg.washlets = kept;
+      save_settings();
+      wash_reload = true;
+      wash_target = -1;               // Set the list (new ones included) to match presence again
+      int n = 0;
+      for (int i = 0; i < (int)kept.length(); i++) n += kept[i] == ';';
+      log_event("washlets now " + String(kept.length() ? n + 1 : 0));
+      return "saved; their addresses come from the next sweep (2 min)";
+    }
+    return washlets_text();
+  }
+  if (verb == "kasa") {
+    if (rest.startsWith("auth ")) {
+      String h = rest.substring(5);
+      h.trim();
+      h.toLowerCase();
+      bool hex = h.length() == 64;
+      for (int i = 0; hex && i < 64; i++) hex = isxdigit((unsigned char)h[i]);
+      if (!hex) return "kasa auth takes the 64-hex-digit login hash from rcctl kasa-auth";
+      cfg.kasa_auth = h;
+      save_settings();
+      log_event("Kasa login hash set");
+      return "saved";
+    }
+    return String("Kasa login hash ") + (cfg.kasa_auth.length() == 64 ? "set" : "not set");
+  }
   if (verb == "upload") {
     if (rest == "on" || rest == "off") { cfg.upload = rest == "on"; save_settings(); }
     return String("upload ") + (cfg.upload ? "on" : "off");
   }
   if (verb == "update") { update_check_requested = true; return "checking for new firmware"; }
   if (verb == "reboot") { stop_run("reboot"); log_event("rebooting on command"); delay(300); ESP.restart(); return ""; }
-  return "run | stop | mode auto|home|away | set ... | phone add|del ... | phones | guests [on|off] | guest ignore|unignore <mac> | hue [pair <ip>|forget [ip]|batteries|lights|rooms|delete-light <b.id>|delete-sensor <b.id>] | upload on|off | update check | reboot";
+  return "run | stop | mode auto|home|away | set ... | phone add|del ... | phones | guests [on|off] | guest ignore|unignore <mac> | hue [pair <ip>|forget [ip]|batteries|lights|rooms|delete-light <b.id>|delete-sensor <b.id>] | washlet add|del <mac> | washlets [on|off] | kasa [auth <hash>] | upload on|off | update check | reboot";
 }
 
 void watch_serial(void)
@@ -1457,6 +1762,7 @@ void handle_status(void)
   s += "  \"hue_change_min_ago\": " + minutes_since(hue_change_ms) + ",\n";
   s += "  \"hue_lights_on\": " + String(hue_lights_on) + ",\n";
   s += "  \"hue_bridges\": " + String(bridge_count) + ",\n";
+  s += "  \"washlets\": \"" + String(wash_target < 0 ? "not decided" : wash_target ? "on" : "off") + ", " + String(washlet_count) + " listed\",\n";
   int low = -1;
   xSemaphoreTake(hue_mutex, portMAX_DELAY);
   for (int i = 0; i < hue_batt_count; i++) if (low < 0 || hue_batts[i].s.battery < low) low = hue_batts[i].s.battery;

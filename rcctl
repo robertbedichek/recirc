@@ -10,6 +10,10 @@
   rcctl log [BYTES]        recent output
   rcctl cmd WORDS...       a console command, e.g. "rcctl cmd phone add aa:bb:cc:dd:ee:ff rob"
   rcctl wifi               set the Wi-Fi networks compiled into the firmware (the house's, plus an optional second)
+  rcctl kasa-login IP...   ask for the Kasa (TP-Link) account login, check it against those plugs, and keep only
+                           the hashes the plugs check (~/.config/recirc/kasa_auth), never the password
+  rcctl kasa-list IP...    name, model and on/off of each Kasa plug
+  rcctl kasa-auth          send the saved Kasa login hash to the controller (for plugs that need it)
 
 The controller is http://recirc (set RCCTL_HOST to override).  Its secrets live in ~/.config/recirc/, made on
 first use and compiled into the firmware; never print them:
@@ -171,6 +175,37 @@ def flash(port=None):
     sys.exit(r.returncode)
 
 
+def kasa_login(ips):
+    import kasa_klap
+    if not ips:
+        sys.exit("usage: rcctl kasa-login IP [IP...]  (the plugs that answer only the newer protocol)")
+    email = input("Kasa (TP-Link) account email: ").strip()
+    auth = kasa_klap.auth_hashes(email, getpass.getpass("Kasa password (not shown): "))
+    ok = 0
+    for ip in ips:
+        try:
+            local, remote, server_hash, _ = kasa_klap.handshake1(ip)
+            v = kasa_klap.which_version(local, remote, server_hash, auth)
+            print(f"{ip}: " + (f"login accepted ({v})" if v else "login NOT accepted"))
+            ok += bool(v)
+        except Exception as e:
+            print(f"{ip}: no answer ({e})")
+    if not ok:
+        sys.exit("Not saved: no plug accepted it. Check the email and password (the ones the Kasa app uses).")
+    private_write(kasa_klap.AUTH_FILE, json.dumps(auth) + "\n")
+    print(f"Saved the login hashes (not the password) in {kasa_klap.AUTH_FILE}.")
+
+
+def kasa_list(ips):
+    import kasa_klap
+    for ip in ips:
+        try:
+            i = kasa_klap.sysinfo(ip)
+            print(f"{ip:15} {i.get('model', '?'):12} on={i.get('relay_state', '?')} mac={i.get('mac', '?')} {i.get('alias', '?')}")
+        except Exception as e:
+            print(f"{ip:15} error: {e}")
+
+
 def main():
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help", "help"):
@@ -191,6 +226,13 @@ def main():
         print(request("/log" + (f"?bytes={int(args[1])}" if len(args) > 1 else "")), end="")
     elif c == "cmd":
         print(cmd(" ".join(args[1:])), end="")
+    elif c == "kasa-login":
+        kasa_login(args[1:])
+    elif c == "kasa-auth":
+        import kasa_klap
+        print(cmd("kasa auth " + kasa_klap.load_auth()["v2"]), end="")
+    elif c == "kasa-list":
+        kasa_list(args[1:])
     elif c == "wifi":
         wifi(ask=True)
         print("saved; it takes effect at the next build")

@@ -38,6 +38,15 @@ Controller for a house's hot-water recirculation pump: a Waveshare
     room.
 
   With all of these off it assumes someone is home. `mode home` and `mode away` override this.
+- **Washlets** (or any Kasa smart plugs, up to 6, listed by MAC with `washlet add <mac>`): switched on as soon as
+  someone is home, and off once the house has read empty for another hour (presence drops out briefly even with
+  people there). Only at those changes, so a plug switched by hand stays that way until the next arrival or
+  departure; after a boot, once presence has settled, they are set to match it. Addresses come from the ARP sweep.
+  Older plugs speak Kasa's open protocol (TCP 9999); newer ones only KLAP, which needs a hash of the owner's TP-Link
+  login: `rcctl kasa-login IP...` asks for the email and password (not shown), checks them against the plugs and
+  saves only the hashes in `~/.config/recirc/kasa_auth`; `rcctl kasa-auth` sends the hash to the controller (`kasa auth`).
+  The password is never stored. `washlets` lists them; `washlets on|off` switches them once for a test. A plug
+  that won't switch for 5 minutes logs an alert. recirc.txt names them only by number.
 - **Watch alert**: a sign of someone at the house (an occupancy signal, a Hue light switched, a guest device
   arriving) while no family phone has been seen for `hold` minutes logs one
   `alert someone is at the house but neither family phone is on the network (last seen 988 min ago): ecobee living`,
