@@ -51,6 +51,7 @@
 //   hue rooms                       rooms and zones with their bulbs, and the rooms each switch acts on
 //   washlet add <mac> | washlet del <mac> | washlets [on|off]   Kasa plugs powering the toilet seats (see "Washlets";
 //                                   "washlets on|off" switches them once, for a test, without changing the plan)
+//   furnace add <mac> | furnace del <mac> | furnace [on|off]    the same for the furnace's power plug
 //   kasa auth <64 hex> | kasa       the KLAP login hash for newer Kasa plugs (from "rcctl kasa-auth"), or whether it is set
 //   upload on|off | update check | reboot | help
 
@@ -113,7 +114,8 @@ struct Settings {
   String ignore;              // "aa:bb:cc:dd:ee:ff;..." private-address devices that never mean someone is home
   bool watch = true;          // Alert on signs of someone at the house while no family phone is on the network
   String hue;                 // "ip key\n" per paired Hue bridge (key from "hue pair")
-  String washlets;            // "aa:bb:cc:dd:ee:ff;..." Kasa plugs powering the toilet seats
+  String washlets;            // "aa:bb:cc:dd:ee:ff;..." Kasa plugs powering the toilet seats; "=f" after a MAC marks
+                              // the furnace's power plug
   String kasa_auth;           // 64 hex: sha256(sha1(email) + sha1(password)) of the TP-Link login, for KLAP plugs
 } cfg;
 
@@ -413,6 +415,7 @@ Washlet washlets[WASH_MAX];
 int washlet_count = 0;
 volatile bool wash_reload = true;     // cfg.washlets changed: the presence task rebuilds the table
 volatile int wash_manual = -1;        // "washlets on|off": switch them once, from the presence task
+volatile int furn_manual = -1;        // "furnace on|off" likewise
 int wash_target = -1;                 // What presence last called for: -1 not yet, 0 off, 1 on
 int arrivals_phone = 0, arrivals_guest = 0;  // Counted in lwIP's thread (presence_mutex held), logged by the presence task
 unsigned long guest_arrival_ms = 0;   // millis() a guest device last arrived, 0 if none since boot
@@ -1102,6 +1105,8 @@ String hue_pair(const String &ip)
 // protocol on TCP 9999 (XOR "autokey" 171); newer ones only KLAP: HTTP on port 80, a handshake proving the owner's
 // login hash (cfg.kasa_auth, sha256(sha1(email) + sha1(password)), set by "rcctl kasa-auth"; never the password), then
 // AES-128-CBC requests.  In recirc.txt they appear only by number, never by MAC, address or name.
+// The furnace's power plug ("furnace add <mac>", kind 'f') follows the same plan; no freeze guard (the house is by the
+// ocean and it never gets near freezing).
 
 #define WASH_OFF_DELAY_MS (60 * 60000UL)
 #define WASH_RETRY_MS (60000UL)
@@ -1119,9 +1124,13 @@ void load_washlets(void)              // From cfg.washlets; presence task only. 
     int end = cfg.washlets.indexOf(';', start);
     if (end < 0) end = cfg.washlets.length();
     uint8_t m[6];
-    if (parse_mac(cfg.washlets.substring(start, end), m)) {
+    String item = cfg.washlets.substring(start, end);
+    char kind = item.endsWith("=f") ? 'f' : 'w';
+    if (kind == 'f') item.remove(item.length() - 2);
+    if (parse_mac(item, m)) {
       Washlet &w = washlets[washlet_count++];
       w = Washlet();
+      w.kind = kind;
       memcpy(w.mac, m, 6);
       w.state = -1;
       for (int i = 0; i < old_count; i++)
@@ -1277,15 +1286,23 @@ static bool wash_set(Washlet &w, int on)     // Switch, then read back
   return true;
 }
 
+static bool have_kind(char k)
+{
+  for (int i = 0; i < washlet_count; i++) if (washlets[i].kind == k) return true;
+  return false;
+}
+
 void washlet_check(void)              // From the presence task, every second
 {
   if (wash_reload) { wash_reload = false; load_washlets(); }
   if (!washlet_count) return;
-  if (wash_manual >= 0) {             // "washlets on|off": once, without changing the plan
-    int on = wash_manual;
-    wash_manual = -1;
-    for (int i = 0; i < washlet_count; i++) if (!wash_set(washlets[i], on)) washlets[i].state = -1;
-    return;
+  for (int k = 0; k < 2; k++) {       // "washlets on|off", "furnace on|off": once, without changing the plan
+    volatile int &manual = k ? furn_manual : wash_manual;
+    if (manual < 0) continue;
+    int on = manual;
+    manual = -1;
+    for (int i = 0; i < washlet_count; i++)
+      if (washlets[i].kind == (k ? 'f' : 'w') && !wash_set(washlets[i], on)) washlets[i].state = -1;
   }
   if (millis() < BOOT_GRACE_MS) return;      // Presence is still being learned
   static unsigned long empty_since = 0;
@@ -1299,21 +1316,24 @@ void washlet_check(void)              // From the presence task, every second
     bool first = wash_target < 0;
     wash_target = want;
     for (int i = 0; i < washlet_count; i++) { washlets[i].pending = true; washlets[i].tries = 0; washlets[i].last_try = 0; }
-    log_event(String("washlets ") + (want ? "on: someone is home" : first ? "off: nobody home" : "off: the house has been empty an hour"));
+    String why = want ? "on: someone is home" : first ? "off: nobody home" : "off: the house has been empty an hour";
+    if (have_kind('w')) log_event("washlets " + why);
+    if (have_kind('f')) log_event("furnace " + why);
   }
   for (int i = 0; i < washlet_count; i++) {
     Washlet &w = washlets[i];
     if (!w.pending || (w.last_try && millis() - w.last_try < WASH_RETRY_MS)) continue;
     w.last_try = millis();
     w.tries++;
+    String tag = w.kind == 'f' ? String("furnace plug") : "washlet " + String(i + 1);
     if (wash_set(w, wash_target)) {
       w.pending = false;
       w.err = "";
-      if (w.tries > WASH_ALERT_TRIES) log_event("washlet " + String(i + 1) + " switched " + (wash_target ? "on" : "off") + " after all");
+      if (w.tries > WASH_ALERT_TRIES) log_event(tag + " switched " + (wash_target ? "on" : "off") + " after all");
     } else {
       w.state = -1;
       if (w.tries == WASH_ALERT_TRIES)
-        log_event("alert washlet " + String(i + 1) + " did not switch " + (wash_target ? "on" : "off") + ": " + w.err);
+        log_event("alert " + tag + " did not switch " + (wash_target ? "on" : "off") + ": " + w.err);
       if (w.tries >= WASH_GIVE_UP) w.pending = false;
     }
   }
@@ -1325,12 +1345,12 @@ String washlets_text(void)            // For the "washlets" command (LAN token o
              ", Kasa login hash " + (cfg.kasa_auth.length() == 64 ? "set" : "not set") + "\n";
   for (int i = 0; i < washlet_count; i++) {
     Washlet &w = washlets[i];
-    r += String(i + 1) + " " + mac_text(w.mac) + " " + (w.ip ? IPAddress(w.ip).toString() : String("(address not seen yet)")) +
+    r += String(i + 1) + (w.kind == 'f' ? " furnace " : " washlet ") + mac_text(w.mac) + " " + (w.ip ? IPAddress(w.ip).toString() : String("(address not seen yet)")) +
          " " + (w.proto == 1 ? "open" : w.proto == 2 ? "klap" : "?") + " " +
          (w.state < 0 ? "state unknown" : w.state ? "on" : "off") + (w.pending ? ", switching" : "") +
          (w.err.length() ? ", last error: " + w.err : "") + "\n";
   }
-  return washlet_count ? r : r + "no washlets listed (washlet add <mac>)";
+  return washlet_count ? r : r + "no plugs listed (washlet add <mac>, furnace add <mac>)";
 }
 
 void presence_task(void *arg)
@@ -1655,29 +1675,33 @@ String run_command(String c)
     if (rest == "lights") { hue_batt_pending = bridge_count > 0; return hue_lights_text() + "(reading them again now)"; }
     return hue_bridges_text();
   }
-  if (verb == "washlet" || verb == "washlets") {
-    if (rest == "on" || rest == "off") { wash_manual = rest == "on"; return "switching them " + rest + " once (the plan is unchanged)\n" + washlets_text(); }
+  if (verb == "washlet" || verb == "washlets" || verb == "furnace") {
+    bool furn = verb == "furnace";
+    if (rest == "on" || rest == "off") {
+      (furn ? furn_manual : wash_manual) = rest == "on";
+      return "switching " + String(furn ? "the furnace plug " : "the washlets ") + rest + " once (the plan is unchanged)\n" + washlets_text();
+    }
     String sub = rest.substring(0, rest.indexOf(' ') < 0 ? rest.length() : rest.indexOf(' '));
     if (sub == "add" || sub == "del") {
       uint8_t m[6];
-      if (!parse_mac(rest.substring(sub.length()), m)) return "washlet add <aa:bb:cc:dd:ee:ff> | washlet del <mac>";
+      if (!parse_mac(rest.substring(sub.length()), m)) return verb + " add <aa:bb:cc:dd:ee:ff> | " + verb + " del <mac>";
       String key = mac_text(m), kept;
       int start = 0;
       while (start < (int)cfg.washlets.length()) {        // Rebuild the list without this MAC
         int end = cfg.washlets.indexOf(';', start);
         if (end < 0) end = cfg.washlets.length();
         String item = cfg.washlets.substring(start, end);
-        if (item.length() && item != key) kept += (kept.length() ? ";" : "") + item;
+        if (item.length() && !item.startsWith(key)) kept += (kept.length() ? ";" : "") + item;
         start = end + 1;
       }
-      if (sub == "add") kept += (kept.length() ? ";" : "") + key;
+      if (sub == "add") kept += (kept.length() ? ";" : "") + key + (furn ? "=f" : "");
       cfg.washlets = kept;
       save_settings();
       wash_reload = true;
       wash_target = -1;               // Set the list (new ones included) to match presence again
       int n = 0;
       for (int i = 0; i < (int)kept.length(); i++) n += kept[i] == ';';
-      log_event("washlets now " + String(kept.length() ? n + 1 : 0));
+      log_event("Kasa plugs now " + String(kept.length() ? n + 1 : 0));
       return "saved; their addresses come from the next sweep (2 min)";
     }
     return washlets_text();
@@ -1703,7 +1727,7 @@ String run_command(String c)
   }
   if (verb == "update") { update_check_requested = true; return "checking for new firmware"; }
   if (verb == "reboot") { stop_run("reboot"); log_event("rebooting on command"); delay(300); ESP.restart(); return ""; }
-  return "run | stop | mode auto|home|away | set ... | phone add|del ... | phones | guests [on|off] | guest ignore|unignore <mac> | hue [pair <ip>|forget [ip]|batteries|lights|rooms|delete-light <b.id>|delete-sensor <b.id>] | washlet add|del <mac> | washlets [on|off] | kasa [auth <hash>] | upload on|off | update check | reboot";
+  return "run | stop | mode auto|home|away | set ... | phone add|del ... | phones | guests [on|off] | guest ignore|unignore <mac> | hue [pair <ip>|forget [ip]|batteries|lights|rooms|delete-light <b.id>|delete-sensor <b.id>] | washlet add|del <mac> | washlets [on|off] | furnace add|del <mac> | furnace [on|off] | kasa [auth <hash>] | upload on|off | update check | reboot";
 }
 
 void watch_serial(void)
@@ -1762,7 +1786,7 @@ void handle_status(void)
   s += "  \"hue_change_min_ago\": " + minutes_since(hue_change_ms) + ",\n";
   s += "  \"hue_lights_on\": " + String(hue_lights_on) + ",\n";
   s += "  \"hue_bridges\": " + String(bridge_count) + ",\n";
-  s += "  \"washlets\": \"" + String(wash_target < 0 ? "not decided" : wash_target ? "on" : "off") + ", " + String(washlet_count) + " listed\",\n";
+  s += "  \"washlets\": \"" + String(wash_target < 0 ? "not decided" : wash_target ? "on" : "off") + ", " + String(washlet_count) + " plugs listed\",\n";
   int low = -1;
   xSemaphoreTake(hue_mutex, portMAX_DELAY);
   for (int i = 0; i < hue_batt_count; i++) if (low < 0 || hue_batts[i].s.battery < low) low = hue_batts[i].s.battery;

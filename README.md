@@ -47,6 +47,9 @@ Controller for a house's hot-water recirculation pump: a Waveshare
   saves only the hashes in `~/.config/recirc/kasa_auth`; `rcctl kasa-auth` sends the hash to the controller (`kasa auth`).
   The password is never stored. `washlets` lists them; `washlets on|off` switches them once for a test. A plug
   that won't switch for 5 minutes logs an alert. recirc.txt names them only by number.
+- **Furnace power** (`furnace add <mac>`): a Kasa plug on the furnace follows the same plan as the washlets: on at
+  arrival, off an hour after the house reads empty. There is no freeze guard (it is meant for a house where it never
+  gets near freezing). `furnace on|off` switches it once for a test.
 - **Watch alert**: a sign of someone at the house (an occupancy signal, a Hue light switched, a guest device
   arriving) while no family phone has been seen for `hold` minutes logs one
   `alert someone is at the house but neither family phone is on the network (last seen 988 min ago): ecobee living`,
