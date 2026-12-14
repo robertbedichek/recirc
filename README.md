@@ -50,6 +50,12 @@ Controller for a house's hot-water recirculation pump: a Waveshare
 - **Furnace power** (`furnace add <mac>`): a Kasa plug on the furnace follows the same plan as the washlets: on at
   arrival, off an hour after the house reads empty. There is no freeze guard (it is meant for a house where it never
   gets near freezing). `furnace on|off` switches it once for a test.
+- **Spa heater** (`spa add <mac>`): a back-stop for forgetting to turn the spa off when leaving. Once someone has
+  been home since boot, the plug is switched off once when the house crosses 14 hours empty. It is never switched on:
+  the spa takes about 10 hours to heat, so it is turned on by hand ahead of arriving, often while the house has been
+  empty for days, and that never triggers an off (only the crossing does). People at the house (cleaners, say) restart
+  the 14 hours but never turn it on. A reboot during an absence means no back-stop for that absence. `spa off`
+  switches it off once.
 - **Watch alert**: a sign of someone at the house (an occupancy signal, a Hue light switched, a guest device
   arriving) while no family phone has been seen for `hold` minutes logs one
   `alert someone is at the house but neither family phone is on the network (last seen 988 min ago): ecobee living`,
